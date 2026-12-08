@@ -18,6 +18,7 @@
 #include "replication/decode.h"
 #include "replication/logical.h"
 #include "replication/slot.h"
+#include "storage/fd.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/inval.h"
@@ -245,7 +246,10 @@ create_logical_replication_slot(char *name, char *plugin,
 	 * slots can be created as temporary from beginning as they get dropped on
 	 * error as well.
 	 */
-#if (PG_VERSION_NUM >= 170000)
+#if (PG_VERSION_NUM >= 190000)
+	ReplicationSlotCreate(name, true,
+						  temporary ? RS_TEMPORARY : RS_EPHEMERAL, false, false, false, false);
+#elif (PG_VERSION_NUM >= 170000)
 	ReplicationSlotCreate(name, true,
 						  temporary ? RS_TEMPORARY : RS_EPHEMERAL, false, false, false);
 #else
@@ -273,7 +277,16 @@ create_logical_replication_slot(char *name, char *plugin,
 	 * Note: when !find_startpoint this is still important, because it's at
 	 * this point that the output plugin is validated.
 	 */
-#if (PG_VERSION_NUM >= 130000)
+#if (PG_VERSION_NUM >= 190000)
+	ctx = CreateInitDecodingContext(plugin, NIL,
+									false,	/* just catalogs is OK */
+									false,	/* not repack */
+									restart_lsn,
+									XL_ROUTINE(.page_read = read_local_xlog_page,
+											   .segment_open = wal_segment_open,
+											   .segment_close = wal_segment_close),
+									NULL, NULL, NULL);
+#elif (PG_VERSION_NUM >= 130000)
 	ctx = CreateInitDecodingContext(plugin, NIL,
 									false,	/* just catalogs is OK */
 									restart_lsn,
@@ -329,7 +342,22 @@ pg_create_logical_replication_slot_lsn(PG_FUNCTION_ARGS)
 	if (!force)
 		check_lsn_not_on_current_timeline(restart_lsn);
 
+#if (PG_VERSION_NUM >= 190000)
+	CheckLogicalDecodingRequirements(false);
+
+	/*
+	 * Since PostgreSQL 19 logical decoding can be enabled at runtime with
+	 * wal_level = replica, and CheckLogicalDecodingRequirements() no longer
+	 * checks wal_level.  WAL written before that lacks the information needed
+	 * for decoding, so a slot in the past still requires wal_level = logical.
+	 */
+	if (wal_level < WAL_LEVEL_LOGICAL)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("logical decoding requires \"wal_level\" >= \"logical\"")));
+#else
 	CheckLogicalDecodingRequirements();
+#endif
 
 	create_logical_replication_slot(NameStr(*name),
 									NameStr(*plugin),
